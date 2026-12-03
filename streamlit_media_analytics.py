@@ -97,25 +97,50 @@ def alt_cz(chart: alt.Chart) -> alt.Chart:
     return chart.configure(locale={"number": _CZ_NUMBER_LOCALE})
 
 
+_TABLE_COL_LABELS = {
+    "EpisodeName": L_EPIZODA,
+    "PodcastName": L_POŘAD,
+    "Downloads": L_STAŽENÍ,
+    "Zhlédnutí": L_ZHLÉDNUTÍ,
+    "TotalUsage": L_CELKEM_VYUŽITÍ,
+    "Epizod": "Epizod",
+    "AvgViewsPerEpisode": "Ø zhlédnutí / epizoda",
+    "AvgMonthlyViews": "Ø zhlédnutí / měsíc",
+    "Podíl": "Podíl",
+}
+
+# Sloupce s podílem 0–1 → formát percent (řazení zůstane numerické)
+_PERCENT_COLS = frozenset({"Podíl", "Podíl kumulativně"})
+
+
 def dataframe_display_labels(df: pd.DataFrame) -> pd.DataFrame:
-    """Přejmenuje sloupce pro zobrazení v tabulkách (konzistentní české názvy)
-    a formátuje čísla s oddělovačem tisíců mezerou (např. 1 000)."""
-    mapping = {
-        "EpisodeName": L_EPIZODA,
-        "PodcastName": L_POŘAD,
-        "Downloads": L_STAŽENÍ,
-        "Zhlédnutí": L_ZHLÉDNUTÍ,
-        "TotalUsage": L_CELKEM_VYUŽITÍ,
-        "Epizod": "Epizod",
-        "AvgViewsPerEpisode": "Ø zhlédnutí / epizoda",
-        "AvgMonthlyViews": "Ø zhlédnutí / měsíc",
-    }
-    out = df.rename(columns={k: v for k, v in mapping.items() if k in df.columns})
+    """Přejmenuje sloupce pro zobrazení; čísla nechá numerická (kvůli správnému řazení)."""
+    out = df.rename(columns={k: v for k, v in _TABLE_COL_LABELS.items() if k in df.columns})
     out = out.reset_index(drop=True)
     out.index = pd.RangeIndex(1, len(out) + 1, name="Pořadí")
-    for col in out.select_dtypes(include="number").columns:
-        out[col] = out[col].map(fmt_tisice)
     return out
+
+
+def dataframe_column_config(df: pd.DataFrame) -> dict:
+    """column_config pro st.dataframe: čísla a % se zobrazí hezky, ale řadí se numericky."""
+    config: dict = {}
+    for col in df.columns:
+        if col in _PERCENT_COLS or str(col).startswith("Podíl"):
+            config[col] = st.column_config.NumberColumn(col, format="percent")
+        elif pd.api.types.is_numeric_dtype(df[col]):
+            # localized = oddělovač tisíců podle locale prohlížeče; řazení zůstane podle hodnoty
+            config[col] = st.column_config.NumberColumn(col, format="localized")
+    return config
+
+
+def show_dataframe(df: pd.DataFrame) -> None:
+    """Tabulka s českými názvy sloupců; řazení podle absolutní hodnoty, ne podle textu."""
+    prepared = dataframe_display_labels(df)
+    st.dataframe(
+        prepared,
+        column_config=dataframe_column_config(prepared),
+        use_container_width=True,
+    )
 
 
 def load_naklady_dict() -> Dict[int, float]:
@@ -1160,7 +1185,7 @@ def render_monthly_top_episodes(
 
     out = top_month.rename(columns={"Epizoda": "EpisodeName"})
     out = out[["EpisodeName", "PodcastName", "Downloads", "Zhlédnutí", "TotalUsage"]]
-    st.dataframe(dataframe_display_labels(out), use_container_width=True)
+    show_dataframe(out)
 
 
 def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None):
@@ -1173,20 +1198,17 @@ def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None)
         .head(top_n)
     )
     st.markdown(f"**Nejsilnější epizody** (TOP {top_n} podle {L_CELKEM_VYUŽITÍ_GEN}):")
-    st.dataframe(
-        dataframe_display_labels(
-            top[
-                [
-                    "EpisodeName",
-                    "PodcastName",
-                    "Downloads",
-                    "Zhlédnutí",
-                    "AvgMonthlyViews",
-                    "TotalUsage",
-                ]
+    show_dataframe(
+        top[
+            [
+                "EpisodeName",
+                "PodcastName",
+                "Downloads",
+                "Zhlédnutí",
+                "AvgMonthlyViews",
+                "TotalUsage",
             ]
-        ),
-        use_container_width=True,
+        ]
     )
     st.caption(
         "**Ø zhlédnutí / měsíc** = lifetime YouTube zhlédnutí ÷ počet měsíců od vydání "
@@ -1302,9 +1324,7 @@ def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None)
         )
 
         table_out = by_podcast_total.head(top_podcast).copy()
-        table_out["Podíl"] = (table_out["TotalUsage"] / grand_total).map(
-            lambda x: f"{x:.1%}".replace(".", ",")
-        )
+        table_out["Podíl"] = table_out["TotalUsage"] / grand_total
         table_out = table_out[
             [
                 "PodcastName",
@@ -1316,15 +1336,9 @@ def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None)
                 "Podíl",
             ]
         ]
-        st.dataframe(
-            dataframe_display_labels(table_out),
-            use_container_width=True,
-        )
+        show_dataframe(table_out)
     else:
-        st.dataframe(
-            dataframe_display_labels(by_podcast_total.head(top_podcast)),
-            use_container_width=True,
-        )
+        show_dataframe(by_podcast_total.head(top_podcast))
 
     # Průměr zhlédnutí na epizodu v čase (metodika B)
     st.markdown("---")
@@ -1397,7 +1411,7 @@ def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None)
         .sort_values(ascending=False)
         .reset_index()
     )
-    st.dataframe(dataframe_display_labels(by_podcast_downloads.head(top_podcast)), use_container_width=True)
+    show_dataframe(by_podcast_downloads.head(top_podcast))
 
     st.markdown("---")
     st.markdown(f"**Top pořady podle {L_ZHLÉDNUTÍ_YT_POPIS}:**")
@@ -1407,7 +1421,7 @@ def render_insights(df: pd.DataFrame, monthly_yt: Optional[pd.DataFrame] = None)
         .sort_values(ascending=False)
         .reset_index()
     )
-    st.dataframe(dataframe_display_labels(by_podcast_views.head(top_podcast)), use_container_width=True)
+    show_dataframe(by_podcast_views.head(top_podcast))
 
 
 def main():
