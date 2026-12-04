@@ -108,7 +108,7 @@ _TABLE_COL_LABELS = {
     "AvgViewsPerEpisode": "Ø zhlédnutí / epizoda",
     "AvgMonthlyViews": "Ø zhlédnutí / měsíc",
     "Podíl": "Podíl",
-    "Rok": "Rok vydání (YouTube)",
+    "Rok": "Rok vydání",
     "DelkaMin": "Délka (min)",
 }
 
@@ -132,7 +132,7 @@ def dataframe_column_config(df: pd.DataFrame) -> dict:
             config[col] = st.column_config.NumberColumn(col, format="percent")
         elif col in ("Délka (min)", "DelkaMin"):
             config[col] = st.column_config.NumberColumn(col, format="%.1f")
-        elif col in ("Rok vydání (YouTube)", "Rok"):
+        elif col in ("Rok vydání", "Rok"):
             config[col] = st.column_config.NumberColumn(col, format="%d")
         elif pd.api.types.is_numeric_dtype(df[col]):
             # localized = oddělovač tisíců podle locale prohlížeče; řazení zůstane podle hodnoty
@@ -650,23 +650,36 @@ def load_yt_publish_and_duration(table_path: str, table_mtime: float) -> pd.Data
 
 
 def attach_nipos_fields(df: pd.DataFrame) -> pd.DataFrame:
-    """Doplní rok vydání na YouTube a délku záznamu k epizodám ze statistik."""
+    """Doplní rok vydání a délku: YouTube preferovaně, rok jinak z RC PublishDate."""
     out = df.copy()
     out["Rok"] = pd.Series(pd.NA, index=out.index, dtype="Int64")
-    out["DelkaMin"] = pd.NA
+    out["DelkaMin"] = pd.Series(pd.NA, index=out.index, dtype="Float64")
+    out["RokZdroj"] = pd.Series(pd.NA, index=out.index, dtype="string")
+
     table_path = _latest_yt_table_path()
-    if table_path is None:
-        return out
-    meta = load_yt_publish_and_duration(str(table_path), table_path.stat().st_mtime)
-    if meta.empty:
-        return out
-    out["_title_key"] = out["EpisodeName"].map(_norm_episode_title)
-    merged = out.merge(meta, on="_title_key", how="left", suffixes=("", "_yt"))
-    if "Rok_yt" in merged.columns:
-        merged["Rok"] = merged["Rok_yt"]
-        merged["DelkaMin"] = merged["DelkaMin_yt"]
-    merged["Rok"] = merged["Rok"].astype("Int64")
-    return merged.drop(columns=[c for c in ("_title_key", "Rok_yt", "DelkaMin_yt") if c in merged.columns])
+    if table_path is not None:
+        meta = load_yt_publish_and_duration(str(table_path), table_path.stat().st_mtime)
+        if not meta.empty:
+            out["_title_key"] = out["EpisodeName"].map(_norm_episode_title)
+            merged = out.merge(meta, on="_title_key", how="left", suffixes=("", "_yt"))
+            if "Rok_yt" in merged.columns:
+                merged["Rok"] = merged["Rok_yt"]
+            if "DelkaMin_yt" in merged.columns:
+                merged["DelkaMin"] = merged["DelkaMin_yt"]
+            merged["Rok"] = merged["Rok"].astype("Int64")
+            merged.loc[merged["Rok"].notna(), "RokZdroj"] = "YouTube"
+            out = merged.drop(
+                columns=[c for c in ("_title_key", "Rok_yt", "DelkaMin_yt") if c in merged.columns]
+            )
+
+    # Fallback roku z Red Circle (PublishDate v statistika.csv)
+    if "PublishDate" in out.columns:
+        rc_year = pd.to_datetime(out["PublishDate"], errors="coerce").dt.year.astype("Int64")
+        fill = out["Rok"].isna() & rc_year.notna()
+        out.loc[fill, "Rok"] = rc_year.loc[fill]
+        out.loc[fill, "RokZdroj"] = "Red Circle"
+    out["Rok"] = out["Rok"].astype("Int64")
+    return out
 
 
 def render_nipos(df: pd.DataFrame) -> None:
@@ -675,11 +688,14 @@ def render_nipos(df: pd.DataFrame) -> None:
     st.markdown("### NIPOS")
     table = attach_nipos_fields(df)
     known = int(table["Rok"].notna().sum())
+    from_yt = int((table["RokZdroj"] == "YouTube").sum())
+    from_rc = int((table["RokZdroj"] == "Red Circle").sum())
+    with_len = int(table["DelkaMin"].notna().sum())
     st.caption(
-        f"Rok vydání a délka pocházejí z YouTube (export **Data v tabulce**, "
-        f"spárováno u {known} z {len(table)} epizod ve výběru). "
-        f"**{L_ZHLÉDNUTÍ}** = YouTube, **{L_STAŽENÍ}** = Red Circle. "
-        "Epizody jen na Red Circle nemají rok ani délku z YouTube."
+        f"Rok vydání: přednostně YouTube (**Data v tabulce**), jinak datum z Red Circle "
+        f"({from_yt}× YouTube, {from_rc}× Red Circle, celkem rok u {known} z {len(table)}). "
+        f"Délka jen z YouTube ({with_len} epizod). "
+        f"**{L_ZHLÉDNUTÍ}** = YouTube, **{L_STAŽENÍ}** = Red Circle."
     )
     if table.empty:
         st.info("Ve zvoleném filtru nejsou žádné epizody.")
@@ -692,14 +708,15 @@ def render_nipos(df: pd.DataFrame) -> None:
     col_year, col_len = st.columns(2)
     with col_year:
         sel_years = st.multiselect(
-            "Rok vydání (YouTube)",
+            "Rok vydání",
             years,
             default=years,
             key="nipos_years",
+            help="YouTube rok zveřejnění; u epizod jen na Red Circle rok z PublishDate.",
         )
         include_unknown_year = st.checkbox(
-            "Zahrnout epizody bez data zveřejnění na YouTube",
-            value=True,
+            "Zahrnout epizody bez roku vydání",
+            value=False,
             key="nipos_unknown_year",
         )
     with col_len:
