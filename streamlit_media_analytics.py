@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import streamlit as st
 import pandas as pd
 import altair as alt
@@ -107,6 +108,8 @@ _TABLE_COL_LABELS = {
     "AvgViewsPerEpisode": "Ø zhlédnutí / epizoda",
     "AvgMonthlyViews": "Ø zhlédnutí / měsíc",
     "Podíl": "Podíl",
+    "Rok": "Rok vydání (YouTube)",
+    "DelkaMin": "Délka (min)",
 }
 
 # Sloupce s podílem 0–1 → formát percent (řazení zůstane numerické)
@@ -127,6 +130,10 @@ def dataframe_column_config(df: pd.DataFrame) -> dict:
     for col in df.columns:
         if col in _PERCENT_COLS or str(col).startswith("Podíl"):
             config[col] = st.column_config.NumberColumn(col, format="percent")
+        elif col in ("Délka (min)", "DelkaMin"):
+            config[col] = st.column_config.NumberColumn(col, format="%.1f")
+        elif col in ("Rok vydání (YouTube)", "Rok"):
+            config[col] = st.column_config.NumberColumn(col, format="%d")
         elif pd.api.types.is_numeric_dtype(df[col]):
             # localized = oddělovač tisíců podle locale prohlížeče; řazení zůstane podle hodnoty
             config[col] = st.column_config.NumberColumn(col, format="localized")
@@ -600,6 +607,133 @@ def load_monthly_rc(monthly_csv_path: str, monthly_csv_mtime: float) -> Optional
     df["PodcastName"] = df["PodcastName"].fillna("").astype("string")
     df.loc[df["PodcastName"].str.strip() == "", "PodcastName"] = "Bez pořadu"
     return df
+
+
+def _norm_episode_title(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return re.sub(r"\s+", " ", text)
+
+
+def _latest_yt_table_path() -> Optional[Path]:
+    files = [p for p in DATA_DIR.glob("*tabulce*.csv") if p.is_file()]
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
+@st.cache_data
+def load_yt_publish_and_duration(table_path: str, table_mtime: float) -> pd.DataFrame:
+    """Rok zveřejnění a délka z nejnovějšího exportu YouTube „Data v tabulce“.
+
+    `table_mtime` jen invaliduje cache po novém exportu.
+    """
+    _ = table_mtime
+    empty = pd.DataFrame(columns=["_title_key", "Rok", "DelkaMin"])
+    path = Path(table_path)
+    if not path.exists():
+        return empty
+    raw = pd.read_csv(path, encoding="utf-8-sig")
+    if "Název videa" not in raw.columns:
+        return empty
+    raw = raw[raw["Název videa"].fillna("").astype(str).str.strip() != ""].copy()
+    if "Obsah" in raw.columns:
+        raw = raw[raw["Obsah"].astype(str).str.strip().str.lower() != "celkem"]
+    raw["_title_key"] = raw["Název videa"].map(_norm_episode_title)
+    raw["PublishYT"] = pd.to_datetime(raw.get("Čas zveřejnění videa"), errors="coerce")
+    raw["DurationSec"] = pd.to_numeric(raw.get("Délka"), errors="coerce")
+    raw["Rok"] = raw["PublishYT"].dt.year
+    raw["DelkaMin"] = raw["DurationSec"] / 60.0
+    # Při duplicitním názvu necháme záznam s delší stopáží (typicky hlavní video).
+    raw = raw.sort_values("DurationSec", ascending=False)
+    raw = raw.drop_duplicates("_title_key", keep="first")
+    return raw[["_title_key", "Rok", "DelkaMin"]]
+
+
+def attach_nipos_fields(df: pd.DataFrame) -> pd.DataFrame:
+    """Doplní rok vydání na YouTube a délku záznamu k epizodám ze statistik."""
+    out = df.copy()
+    out["Rok"] = pd.Series(pd.NA, index=out.index, dtype="Int64")
+    out["DelkaMin"] = pd.NA
+    table_path = _latest_yt_table_path()
+    if table_path is None:
+        return out
+    meta = load_yt_publish_and_duration(str(table_path), table_path.stat().st_mtime)
+    if meta.empty:
+        return out
+    out["_title_key"] = out["EpisodeName"].map(_norm_episode_title)
+    merged = out.merge(meta, on="_title_key", how="left", suffixes=("", "_yt"))
+    if "Rok_yt" in merged.columns:
+        merged["Rok"] = merged["Rok_yt"]
+        merged["DelkaMin"] = merged["DelkaMin_yt"]
+    merged["Rok"] = merged["Rok"].astype("Int64")
+    return merged.drop(columns=[c for c in ("_title_key", "Rok_yt", "DelkaMin_yt") if c in merged.columns])
+
+
+def render_nipos(df: pd.DataFrame) -> None:
+    """Tabulka pro výkaz NIPOS: rok a délka z YouTube, využití po platformách."""
+    st.markdown("---")
+    st.markdown("### NIPOS")
+    table = attach_nipos_fields(df)
+    known = int(table["Rok"].notna().sum())
+    st.caption(
+        f"Rok vydání a délka pocházejí z YouTube (export **Data v tabulce**, "
+        f"spárováno u {known} z {len(table)} epizod ve výběru). "
+        f"**{L_ZHLÉDNUTÍ}** = YouTube, **{L_STAŽENÍ}** = Red Circle. "
+        "Epizody jen na Red Circle nemají rok ani délku z YouTube."
+    )
+    if table.empty:
+        st.info("Ve zvoleném filtru nejsou žádné epizody.")
+        return
+
+    years = sorted(int(y) for y in table["Rok"].dropna().unique())
+    max_len = float(table["DelkaMin"].max()) if table["DelkaMin"].notna().any() else 1.0
+    max_len = max(1.0, math.ceil(max_len))
+
+    col_year, col_len = st.columns(2)
+    with col_year:
+        sel_years = st.multiselect(
+            "Rok vydání (YouTube)",
+            years,
+            default=years,
+            key="nipos_years",
+        )
+        include_unknown_year = st.checkbox(
+            "Zahrnout epizody bez data zveřejnění na YouTube",
+            value=True,
+            key="nipos_unknown_year",
+        )
+    with col_len:
+        length_range = st.slider(
+            "Délka záznamu (minuty)",
+            min_value=0.0,
+            max_value=max_len,
+            value=(0.0, max_len),
+            step=0.5,
+            key="nipos_length",
+        )
+        include_unknown_length = st.checkbox(
+            "Zahrnout epizody bez údaje o délce",
+            value=True,
+            key="nipos_unknown_length",
+        )
+
+    year_ok = table["Rok"].isin(sel_years) if sel_years else pd.Series(False, index=table.index)
+    if include_unknown_year:
+        year_ok = year_ok | table["Rok"].isna()
+    lo, hi = length_range
+    length_ok = table["DelkaMin"].between(lo, hi, inclusive="both")
+    if include_unknown_length:
+        length_ok = length_ok | table["DelkaMin"].isna()
+    shown = table.loc[year_ok & length_ok].copy()
+    shown = shown.sort_values(["Rok", "EpisodeName"], ascending=[False, True], na_position="last")
+
+    view_cols = ["PodcastName", "EpisodeName", "Rok", "DelkaMin", "Zhlédnutí", "Downloads"]
+    show_dataframe(shown[view_cols])
+    st.caption(
+        f"Zobrazeno {len(shown)} epizod. "
+        f"Součet {L_ZHLÉDNUTÍ.lower()} (YouTube): {fmt_tisice(shown['Zhlédnutí'].sum())} · "
+        f"součet {L_STAŽENÍ.lower()} (Red Circle): {fmt_tisice(shown['Downloads'].sum())}."
+    )
 
 
 def render_overview(
@@ -1468,6 +1602,7 @@ def main():
     render_monthly_top_episodes(filtered, monthly_yt, monthly_rc)
 
     render_insights(filtered, monthly_yt)
+    render_nipos(filtered)
 
 
 if __name__ == "__main__":
