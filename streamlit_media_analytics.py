@@ -5,7 +5,7 @@ import streamlit as st
 import pandas as pd
 import altair as alt
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import csv
 from pandas.errors import ParserError
 
@@ -219,8 +219,120 @@ def cost_breakdown_lines(naklady: Dict[int, float], end_y: int, end_m: int) -> s
     return " · ".join(parts) if parts else ""
 
 
+def available_performance_years(
+    monthly_yt: Optional[pd.DataFrame],
+    monthly_rc: Optional[pd.DataFrame],
+) -> List[int]:
+    """Kalendářní roky pokryté měsíčními YT/RC daty."""
+    years: set[int] = set()
+    for frame in (monthly_yt, monthly_rc):
+        if frame is None or len(frame) == 0 or "Měsíc" not in frame.columns:
+            continue
+        ys = pd.to_datetime(frame["Měsíc"], errors="coerce").dt.year.dropna()
+        years.update(int(y) for y in ys.unique())
+    return sorted(years)
+
+
+def filter_monthly_by_years(
+    monthly: Optional[pd.DataFrame], years: Sequence[int]
+) -> Optional[pd.DataFrame]:
+    """Ořeže měsíční CSV na vybrané kalendářní roky výkonu."""
+    if monthly is None or len(monthly) == 0:
+        return monthly
+    if not years:
+        return monthly.iloc[0:0].copy()
+    out = monthly.copy()
+    ycol = pd.to_datetime(out["Měsíc"], errors="coerce").dt.year
+    return out.loc[ycol.isin(list(years))].copy()
+
+
+def apply_performance_year(
+    df: pd.DataFrame,
+    monthly_yt: Optional[pd.DataFrame],
+    monthly_rc: Optional[pd.DataFrame],
+    years: Sequence[int],
+) -> pd.DataFrame:
+    """Přepíše Downloads/Zhlédnutí/TotalUsage součty aktivity za vybrané roky.
+
+    Lifetime si schová do *_lifetime (pro Ø zhlédnutí / měsíc apod.).
+    Bez měsíčních dat nechá lifetime beze změny.
+    """
+    out = df.copy()
+    if "Downloads_lifetime" not in out.columns:
+        out["Downloads_lifetime"] = pd.to_numeric(out["Downloads"], errors="coerce").fillna(0).astype(int)
+    if "Zhlédnutí_lifetime" not in out.columns:
+        out["Zhlédnutí_lifetime"] = pd.to_numeric(out["Zhlédnutí"], errors="coerce").fillna(0).astype(int)
+
+    has_yt = monthly_yt is not None and len(monthly_yt) > 0
+    has_rc = monthly_rc is not None and len(monthly_rc) > 0
+    if not has_yt and not has_rc:
+        return out
+
+    years_list = list(years)
+    yt_sum: Dict[str, int] = {}
+    if has_yt and years_list:
+        m = filter_monthly_by_years(monthly_yt, years_list)
+        if m is not None and len(m) > 0:
+            g = m.groupby("Epizoda", as_index=True)["YouTube_Zhlédnutí"].sum()
+            yt_sum = {str(k): int(v) for k, v in g.items()}
+
+    rc_sum: Dict[str, int] = {}
+    if has_rc and years_list:
+        m = filter_monthly_by_years(monthly_rc, years_list)
+        if m is not None and len(m) > 0:
+            g = m.groupby("Epizoda", as_index=True)["RedCircle_Downloads"].sum()
+            rc_sum = {str(k): int(v) for k, v in g.items()}
+
+    out["Zhlédnutí"] = out["EpisodeName"].map(lambda e: int(yt_sum.get(str(e), 0))).astype(int)
+    out["Downloads"] = out["EpisodeName"].map(lambda e: int(rc_sum.get(str(e), 0))).astype(int)
+    out["TotalUsage"] = (out["Downloads"] + out["Zhlédnutí"]).astype(int)
+    return out
+
+
+def total_cost_for_performance_years(
+    naklady: Dict[int, float],
+    years: Sequence[int],
+    end_y: int,
+    end_m: int,
+) -> float:
+    """Náklady jen za vybrané roky výkonu (uzavřené celé, běžící rok prorated)."""
+    pm = _proration_months_for_year(end_m)
+    total = 0.0
+    for y in sorted(set(int(x) for x in years)):
+        if y not in naklady:
+            continue
+        if y < end_y:
+            total += naklady[y]
+        elif y == end_y:
+            total += naklady[y] * (pm / 12.0)
+    return total
+
+
+def cost_breakdown_for_performance_years(
+    naklady: Dict[int, float],
+    years: Sequence[int],
+    end_y: int,
+    end_m: int,
+) -> str:
+    pm = _proration_months_for_year(end_m)
+    parts = []
+    for y in sorted(set(int(x) for x in years)):
+        if y not in naklady:
+            continue
+        if y < end_y:
+            parts.append(f"{y}: {fmt_tisice(naklady[y])} Kč (celý rok)")
+        elif y == end_y:
+            p = naklady[y] * (pm / 12.0)
+            parts.append(f"{y}: {fmt_tisice(naklady[y])} × ({end_m}−1)/12 = {fmt_tisice(p)} Kč")
+    return " · ".join(parts) if parts else ""
+
+
 def podcast_lifetime_avg_views(df: pd.DataFrame) -> pd.DataFrame:
-    """Lifetime Ø YouTube zhlédnutí na epizodu pořadu (+ součty a počet epizod)."""
+    """Ø YouTube zhlédnutí na epizodu pořadu (+ součty a počet epizod).
+
+    Součty berou aktuální Downloads/Zhlédnutí (výkon ve filtru).
+    Průměr na epizodu počítá z lifetime zhlédnutí, pokud je k dispozici.
+    """
     if df.empty:
         return pd.DataFrame(
             columns=[
@@ -232,20 +344,25 @@ def podcast_lifetime_avg_views(df: pd.DataFrame) -> pd.DataFrame:
                 "AvgViewsPerEpisode",
             ]
         )
+    work = df.copy()
+    views_for_avg = (
+        "Zhlédnutí_lifetime" if "Zhlédnutí_lifetime" in work.columns else "Zhlédnutí"
+    )
     out = (
-        df.groupby("PodcastName", dropna=False)
+        work.groupby("PodcastName", dropna=False)
         .agg(
             Downloads=("Downloads", "sum"),
             Zhlédnutí=("Zhlédnutí", "sum"),
             TotalUsage=("TotalUsage", "sum"),
             Epizod=("EpisodeName", "count"),
+            _views_avg=(views_for_avg, "sum"),
         )
         .reset_index()
     )
     out["AvgViewsPerEpisode"] = (
-        (out["Zhlédnutí"] / out["Epizod"].clip(lower=1)).round(0).astype(int)
+        (out["_views_avg"] / out["Epizod"].clip(lower=1)).round(0).astype(int)
     )
-    return out.sort_values("TotalUsage", ascending=False).reset_index(drop=True)
+    return out.drop(columns=["_views_avg"]).sort_values("TotalUsage", ascending=False).reset_index(drop=True)
 
 
 def _episode_publish_months(
@@ -292,7 +409,10 @@ def episode_avg_monthly_views(
     avgs = []
     for _, row in out.iterrows():
         pm = pub.get(row["EpisodeName"])
-        views = float(row.get("Zhlédnutí") or 0)
+        if "Zhlédnutí_lifetime" in out.columns:
+            views = float(row.get("Zhlédnutí_lifetime") or 0)
+        else:
+            views = float(row.get("Zhlédnutí") or 0)
         if pm is None or pd.isna(pm):
             avgs.append(pd.NA)
             continue
@@ -391,11 +511,13 @@ def build_cumulative_roi_series(
     naklady: Dict[int, float],
     end_y: int,
     end_m: int,
+    perf_years: Optional[Sequence[int]] = None,
 ) -> pd.DataFrame:
     """Kumulativní ROI po měsících (stejný model jako statické ROI).
 
     YouTube i Red Circle berou skutečná měsíční data (pokud jsou k dispozici).
     Když chybí RC měsíční export, fallback: lifetime Downloads → měsíc PublishDate.
+    `perf_years` omezí měsíce i náklady na vybrané roky výkonu.
     """
     empty = pd.DataFrame(columns=["Měsíc", "Využití kumul", "Hodnota kumul", "Náklady alok", "ROI"])
     n_all = len(df_all)
@@ -406,19 +528,25 @@ def build_cumulative_roi_series(
     share_episodes = n_sel / n_all
     end_ts = pd.Timestamp(year=end_y, month=end_m, day=1)
     episodes_in_scope = set(df["EpisodeName"])
+    years_scope = list(perf_years) if perf_years is not None else None
+
+    monthly_yt_f = filter_monthly_by_years(monthly_yt, years_scope) if years_scope is not None else monthly_yt
+    monthly_rc_f = filter_monthly_by_years(monthly_rc, years_scope) if years_scope is not None else monthly_rc
 
     # Red Circle měsíčně (preferováno) / fallback na měsíc publikace
     rc_by_month = pd.DataFrame(columns=["Měsíc", "rc_month_usage"])
-    if monthly_rc is not None and len(monthly_rc) > 0:
-        m_rc = monthly_rc[monthly_rc["Epizoda"].isin(episodes_in_scope)].copy()
+    if monthly_rc_f is not None and len(monthly_rc_f) > 0:
+        m_rc = monthly_rc_f[monthly_rc_f["Epizoda"].isin(episodes_in_scope)].copy()
         if len(m_rc) > 0:
             rc_by_month = (
                 m_rc.groupby("Měsíc", as_index=False)["RedCircle_Downloads"]
                 .sum()
                 .rename(columns={"RedCircle_Downloads": "rc_month_usage"})
             )
-    if rc_by_month.empty:
-        rc = df[["EpisodeName", "Downloads", "PublishDate"]].copy()
+    if rc_by_month.empty and years_scope is None:
+        dl_col = "Downloads_lifetime" if "Downloads_lifetime" in df.columns else "Downloads"
+        rc = df[["EpisodeName", dl_col, "PublishDate"]].copy()
+        rc = rc.rename(columns={dl_col: "Downloads"})
         rc["Měsíc"] = rc["PublishDate"].dt.to_period("M").dt.to_timestamp()
         rc.loc[rc["Měsíc"].isna(), "Měsíc"] = end_ts
         rc_by_month = (
@@ -429,8 +557,8 @@ def build_cumulative_roi_series(
 
     # YouTube měsíčně pro epizody ve výběru
     yt_by_month = pd.DataFrame(columns=["Měsíc", "yt_month_usage"])
-    if monthly_yt is not None and len(monthly_yt) > 0:
-        m = monthly_yt[monthly_yt["Epizoda"].isin(episodes_in_scope)].copy()
+    if monthly_yt_f is not None and len(monthly_yt_f) > 0:
+        m = monthly_yt_f[monthly_yt_f["Epizoda"].isin(episodes_in_scope)].copy()
         if len(m) > 0:
             yt_by_month = (
                 m.groupby("Měsíc", as_index=False)["YouTube_Zhlédnutí"]
@@ -438,9 +566,11 @@ def build_cumulative_roi_series(
                 .rename(columns={"YouTube_Zhlédnutí": "yt_month_usage"})
             )
 
-    # Začátek řady: nejdřívější z (leden prvního roku nákladů, první RC/YT aktivita)
+    # Začátek řady: nejdřívější z (leden prvního roku nákladů / výkonu, první RC/YT aktivita)
     start_candidates: list[pd.Timestamp] = []
-    if naklady:
+    if years_scope:
+        start_candidates.append(pd.Timestamp(year=min(years_scope), month=1, day=1))
+    elif naklady:
         start_candidates.append(pd.Timestamp(year=min(naklady.keys()), month=1, day=1))
     if len(rc_by_month) > 0:
         rc_nz = rc_by_month[rc_by_month["rc_month_usage"] > 0]
@@ -455,10 +585,21 @@ def build_cumulative_roi_series(
     if not start_candidates:
         return empty
     start_ts = min(start_candidates)
+    if years_scope:
+        end_cap = pd.Timestamp(year=max(years_scope), month=12, day=1)
+        if end_y in years_scope:
+            end_cap = min(end_cap, end_ts)
+        else:
+            end_cap = min(end_cap, end_ts)
+        end_ts = end_cap
     if start_ts > end_ts:
         return empty
 
     months = pd.date_range(start=start_ts, end=end_ts, freq="MS")
+    if years_scope:
+        months = months[months.year.isin(years_scope)]
+    if len(months) == 0:
+        return empty
     series = pd.DataFrame({"Měsíc": months})
     series = series.merge(yt_by_month, on="Měsíc", how="left")
     series = series.merge(rc_by_month, on="Měsíc", how="left")
@@ -470,7 +611,13 @@ def build_cumulative_roi_series(
 
     costs = []
     for ts in series["Měsíc"]:
-        costs.append(total_cost_prorated(naklady, int(ts.year), int(ts.month)) * share_episodes)
+        if years_scope is not None:
+            c = total_cost_for_performance_years(
+                naklady, years_scope, int(ts.year), int(ts.month)
+            )
+        else:
+            c = total_cost_prorated(naklady, int(ts.year), int(ts.month))
+        costs.append(c * share_episodes)
     series["Náklady alok"] = costs
     series["ROI"] = series.apply(
         lambda r: (r["Hodnota kumul"] - r["Náklady alok"]) / r["Náklady alok"]
@@ -689,7 +836,7 @@ def attach_nipos_fields(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_nipos(df: pd.DataFrame) -> None:
-    """Tabulka pro výkaz NIPOS: délka z YouTube, rok řídí globální filtr v sidebaru."""
+    """Tabulka NIPOS: filtr roku vydání + délky; zhlédnutí/stažení = výkon ze sidebaru."""
     st.markdown("---")
     st.markdown("### NIPOS")
     table = attach_nipos_fields(df)
@@ -697,37 +844,56 @@ def render_nipos(df: pd.DataFrame) -> None:
     from_yt = int((table.get("RokZdroj") == "YouTube").sum()) if "RokZdroj" in table.columns else 0
     from_rc = int((table.get("RokZdroj") == "Red Circle").sum()) if "RokZdroj" in table.columns else 0
     st.caption(
-        f"Rok vydání řídí filtr v sidebaru (YouTube, jinak Red Circle; "
-        f"ve výběru {from_yt}× YouTube, {from_rc}× Red Circle). "
-        f"Délka jen z YouTube ({with_len} epizod). "
-        f"**{L_ZHLÉDNUTÍ}** = YouTube, **{L_STAŽENÍ}** = Red Circle."
+        f"**Rok vydání** filtrujte zde (YouTube, jinak Red Circle; "
+        f"{from_yt}× YouTube, {from_rc}× Red Circle). "
+        f"**{L_ZHLÉDNUTÍ}** / **{L_STAŽENÍ}** = výkon za roky zvolené v sidebaru (měsíční data). "
+        f"Délka jen z YouTube ({with_len} epizod)."
     )
     if table.empty:
         st.info("Ve zvoleném filtru nejsou žádné epizody.")
         return
 
+    years = sorted(int(y) for y in table["Rok"].dropna().unique())
     max_len = float(table["DelkaMin"].max()) if table["DelkaMin"].notna().any() else 1.0
     max_len = max(1.0, math.ceil(max_len))
 
-    length_range = st.slider(
-        "Délka záznamu (minuty)",
-        min_value=0.0,
-        max_value=max_len,
-        value=(0.0, max_len),
-        step=0.5,
-        key="nipos_length",
-    )
-    include_unknown_length = st.checkbox(
-        "Zahrnout epizody bez údaje o délce",
-        value=True,
-        key="nipos_unknown_length",
-    )
+    col_year, col_len = st.columns(2)
+    with col_year:
+        sel_years = st.multiselect(
+            "Rok vydání",
+            years,
+            default=years,
+            key="nipos_years",
+            help="Rok zveřejnění epizody (YouTube → jinak Red Circle).",
+        )
+        include_unknown_year = st.checkbox(
+            "Zahrnout epizody bez roku vydání",
+            value=False,
+            key="nipos_unknown_year",
+        )
+    with col_len:
+        length_range = st.slider(
+            "Délka záznamu (minuty)",
+            min_value=0.0,
+            max_value=max_len,
+            value=(0.0, max_len),
+            step=0.5,
+            key="nipos_length",
+        )
+        include_unknown_length = st.checkbox(
+            "Zahrnout epizody bez údaje o délce",
+            value=True,
+            key="nipos_unknown_length",
+        )
 
+    year_ok = table["Rok"].isin(sel_years) if sel_years else pd.Series(False, index=table.index)
+    if include_unknown_year:
+        year_ok = year_ok | table["Rok"].isna()
     lo, hi = length_range
     length_ok = table["DelkaMin"].between(lo, hi, inclusive="both")
     if include_unknown_length:
         length_ok = length_ok | table["DelkaMin"].isna()
-    shown = table.loc[length_ok].copy()
+    shown = table.loc[year_ok & length_ok].copy()
     shown = shown.sort_values(["Rok", "EpisodeName"], ascending=[False, True], na_position="last")
 
     view_cols = ["PodcastName", "EpisodeName", "Rok", "DelkaMin", "Zhlédnutí", "Downloads"]
@@ -744,8 +910,18 @@ def render_overview(
     df_all: pd.DataFrame,
     monthly_yt: Optional[pd.DataFrame],
     monthly_rc: Optional[pd.DataFrame],
+    perf_years: Optional[Sequence[int]] = None,
 ):
+    years_label = (
+        ", ".join(str(y) for y in sorted(perf_years))
+        if perf_years
+        else "všechny dostupné"
+    )
     st.markdown("### Přehled výkonu online obsahu")
+    st.caption(
+        f"Metriky = **výkon za rok(y) {years_label}** z měsíčních dat YouTube + Red Circle "
+        "(ne lifetime součty ze `statistika.csv`)."
+    )
     total_downloads = df["Downloads"].sum()
     total_views = df["Zhlédnutí"].sum()
     total_usage = df["TotalUsage"].sum()
@@ -762,26 +938,28 @@ def render_overview(
     col2.metric(
         f"Celkem — {L_STAŽENÍ}",
         f"{fmt_tisice(total_downloads)}",
-        help="Součet stažení epizod z Red Circle (podcasty; podle aktuálního výběru pořadů).",
+        help="Součet stažení z Red Circle za vybrané roky výkonu (měsíční data).",
     )
     col3.metric(
         f"Celkem — {L_ZHLÉDNUTÍ}",
         f"{fmt_tisice(total_views)}",
-        help="Součet zhlédnutí videí na YouTube (podle aktuálního výběru pořadů).",
+        help="Součet zhlédnutí na YouTube za vybrané roky výkonu (měsíční data).",
     )
     col4.metric(
         L_CELKEM_VYUŽITÍ,
         f"{fmt_tisice(total_usage)}",
-        help=f"{L_STAŽENÍ} + {L_ZHLÉDNUTÍ}: jedna „jednotka využití“ = jedno stažení nebo jedno zhlédnutí.",
+        help=f"{L_STAŽENÍ} + {L_ZHLÉDNUTÍ} za vybrané roky výkonu.",
     )
 
-    # ROI: náklady z data/naklady.csv + poměr běžícího roku podle posledního měsíce ve statistikách
+    # ROI: náklady jen za vybrané roky výkonu
     naklady = load_naklady_dict()
     period = resolve_stats_end_year_month()
     cost: Optional[float] = None
+    ey = em = None
     if naklady and period:
         ey, em = period
-        cost = total_cost_prorated(naklady, ey, em)
+        years_for_cost = list(perf_years) if perf_years is not None else sorted(naklady.keys())
+        cost = total_cost_for_performance_years(naklady, years_for_cost, ey, em)
 
     st.markdown(f"### ROI podle ochoty platit (WTP {WTP_CZK} Kč)")
     if not naklady:
@@ -795,28 +973,26 @@ def render_overview(
             "Připravte je browser extrakcí (viz **`scripts/Aktualizace.md`**, pak `python3 scripts/update_all.py`)."
         )
     elif cost is not None and cost > 0 and n_episodes_all > 0 and n_episodes > 0 and total_usage > 0:
-        # Náklady nejdou přiřadit ke konkrétní epizodě — alokujeme poměrně podle počtu epizod (řádků) ve výběru
-        # oproti celému souboru. (Alokace podle podílu *využití* by matematicky dávala stejné % ROI pro každý
-        # neprázdný výběr — podíl se vykrátí ve vzorci.)
         share_episodes = n_episodes / n_episodes_all
         cost_allocated = cost * share_episodes
         value_usage = total_usage * WTP_CZK
         roi = (value_usage - cost_allocated) / cost_allocated
-        ey, em = period
-        bd = cost_breakdown_lines(naklady, ey, em)
+        years_for_cost = list(perf_years) if perf_years is not None else sorted(naklady.keys())
+        bd = cost_breakdown_for_performance_years(naklady, years_for_cost, ey, em)
         pm = _proration_months_for_year(em)
         st.caption(
             f"Hodnota 1 využití = **{WTP_CZK} Kč** (ochota platit / WTP z [dotazníkového šetření VISK 2024]({WTP_SURVEY_URL})). "
             f"Vzorec: **(počet využití ve výběru × {WTP_CZK} Kč − alokované náklady) ÷ alokované náklady**. "
-            f"**Celkové náklady** organizace = součet z **`data/naklady.csv`**: celé minulé roky + **({em}−1)/12 = {pm}/12** plánu za **{ey}** "
-            f"(poslední měsíc v exportu **{em:02d}/{ey}** mínus jeden měsíc). "
-            f"**Alokované náklady** = celkové náklady × **({n_episodes} epizod ve výběru / {n_episodes_all} v celém souboru) = {share_episodes:.1%}** → **{fmt_tisice(cost_allocated)} Kč** z **{fmt_tisice(cost)} Kč**. "
+            f"**Náklady** jen za roky výkonu **{years_label}** z **`data/naklady.csv`** "
+            f"(běžící stats-rok **{ey}**: poměr **({em}−1)/12 = {pm}/12**). "
+            f"**Alokované náklady** = náklady × **({n_episodes}/{n_episodes_all}) = {share_episodes:.1%}** → "
+            f"**{fmt_tisice(cost_allocated)} Kč** z **{fmt_tisice(cost)} Kč**. "
             "**0 %** = přínos = náklady; **kladné** = nad náklady; **záporné** = pod náklady."
         )
         with st.expander("Rozpis nákladů pro ROI", expanded=False):
             st.write(bd if bd else "(žádný řádek)")
             st.caption(
-                f"**Celkové náklady (portfolio):** {fmt_tisice(cost)} Kč · "
+                f"**Náklady (roky výkonu):** {fmt_tisice(cost)} Kč · "
                 f"**Epizod ve výběru / v souboru:** {n_episodes} / {n_episodes_all} ({share_episodes:.1%}) · "
                 f"**{L_CELKEM_VYUŽITÍ} (výběr / celý soubor):** {fmt_tisice(total_usage)} / {fmt_tisice(usage_all_portfolio)} · "
                 f"**alokované náklady:** {fmt_tisice(cost_allocated)} Kč"
@@ -853,7 +1029,7 @@ def render_overview(
         st.altair_chart(alt_cz(roi_chart), use_container_width=True)
 
         roi_series = build_cumulative_roi_series(
-            df, df_all, monthly_yt, monthly_rc, naklady, ey, em
+            df, df_all, monthly_yt, monthly_rc, naklady, ey, em, perf_years=years_for_cost
         )
         if len(roi_series) > 0:
             roi_series_plot = roi_series.copy()
@@ -931,7 +1107,10 @@ def render_overview(
         st.caption("Pro vypočtení ROI doplňte náklady a měsíční statistiky (viz výše).")
 
 
-def render_filters(df: pd.DataFrame) -> pd.DataFrame:
+def render_filters(
+    df: pd.DataFrame, year_options: Sequence[int]
+) -> Tuple[pd.DataFrame, List[int]]:
+    """Filtr pořadů + roku výkonu. Vrací (epizody, vybrané roky výkonu)."""
     st.sidebar.header("Filtry")
     podcasts = sorted(df["PodcastName"].unique())
     if "podcasts_sel" not in st.session_state:
@@ -956,11 +1135,14 @@ def render_filters(df: pd.DataFrame) -> pd.DataFrame:
         key="podcasts_sel",
     )
 
-    years = sorted(int(y) for y in df["Rok"].dropna().unique()) if "Rok" in df.columns else []
+    years = [int(y) for y in year_options]
     if "years_sel" not in st.session_state:
         st.session_state["years_sel"] = years
     else:
         st.session_state["years_sel"] = [y for y in st.session_state["years_sel"] if y in years]
+        if not st.session_state["years_sel"] and years:
+            # Po přepnutí z roku vydání na rok výkonu doplň výchozí všechny roky.
+            st.session_state["years_sel"] = years
 
     y_all, y_none = st.sidebar.columns(2)
     if y_all.button("Všechny roky"):
@@ -969,36 +1151,29 @@ def render_filters(df: pd.DataFrame) -> pd.DataFrame:
         st.session_state["years_sel"] = []
 
     sel_years = st.sidebar.multiselect(
-        "Rok vydání",
+        "Rok výkonu",
         years,
         st.session_state["years_sel"],
         key="years_sel",
-        help="Rok vydání epizody: přednostně YouTube, jinak datum z Red Circle. "
-        "Filtruje celý dashboard (katalog epizod), ne aktivitu v daném roce.",
-    )
-    include_unknown_year = st.sidebar.checkbox(
-        "Zahrnout epizody bez roku vydání",
-        value=False,
-        key="years_unknown",
+        help="Kalendářní rok aktivity: součet stažení a zhlédnutí z měsíčních dat "
+        "YouTube + Red Circle v daném roce (ne rok vydání epizody).",
     )
 
     q_show = st.sidebar.text_input("Vyhledat v názvu pořadu", "").strip()
     q_episode = st.sidebar.text_input("Vyhledat v názvu epizody/dílu", "").strip()
 
     mask = df["PodcastName"].isin(sel_podcasts)
-    if "Rok" in df.columns:
-        year_ok = df["Rok"].isin(sel_years) if sel_years else pd.Series(False, index=df.index)
-        if include_unknown_year:
-            year_ok = year_ok | df["Rok"].isna()
-        mask &= year_ok
     if q_show:
         mask &= df["PodcastName"].astype("string").str.contains(q_show, case=False, na=False)
     if q_episode:
         mask &= df["EpisodeName"].astype("string").str.contains(q_episode, case=False, na=False)
 
     out = df[mask]
-    st.sidebar.caption(f"Zobrazeno **{len(out)}** z {len(df)} epizod.")
-    return out
+    years_txt = ", ".join(str(y) for y in sel_years) if sel_years else "—"
+    st.sidebar.caption(
+        f"Zobrazeno **{len(out)}** z {len(df)} epizod · výkon za roky **{years_txt}** (měsíční data)."
+    )
+    return out, list(sel_years)
 
 
 def chart_top_episodes(df: pd.DataFrame):
@@ -1057,28 +1232,36 @@ def chart_time_trend(
     df: pd.DataFrame,
     monthly_yt: Optional[pd.DataFrame],
     monthly_rc: Optional[pd.DataFrame],
+    perf_years: Optional[Sequence[int]] = None,
 ):
     st.markdown("### Trend využití v čase")
+    monthly_yt = filter_monthly_by_years(monthly_yt, perf_years) if perf_years is not None else monthly_yt
+    monthly_rc = filter_monthly_by_years(monthly_rc, perf_years) if perf_years is not None else monthly_rc
     has_yt = monthly_yt is not None and len(monthly_yt) > 0
     has_rc = monthly_rc is not None and len(monthly_rc) > 0
+    years_bit = (
+        f" za rok(y) {', '.join(str(y) for y in sorted(perf_years))}"
+        if perf_years
+        else ""
+    )
     if has_yt and has_rc:
         st.caption(
             f"Měsíční součty {L_ZHLÉDNUTÍ.lower()} (YouTube) a {L_STAŽENÍ.lower()} (Red Circle) "
-            "pro epizody ve zvoleném filtru."
+            f"pro epizody ve zvoleném filtru{years_bit}."
         )
     elif has_yt:
         st.caption(
-            f"Měsíční součty {L_ZHLÉDNUTÍ.lower()} na YouTube. "
+            f"Měsíční součty {L_ZHLÉDNUTÍ.lower()} na YouTube{years_bit}. "
             "U Red Circle chybí měsíční export – trend stažení se nezobrazí."
         )
     elif has_rc:
         st.caption(
-            f"Měsíční součty {L_STAŽENÍ.lower()} na Red Circle. "
+            f"Měsíční součty {L_STAŽENÍ.lower()} na Red Circle{years_bit}. "
             "Pro YouTube trend chybí `MKP Studio - YouTube měsíčně.csv` — viz **`scripts/Aktualizace.md`**."
         )
     else:
         st.info(
-            "Pro trend v čase chybí měsíční data. "
+            "Pro trend v čase chybí měsíční data ve zvolených letech výkonu. "
             "YouTube + Red Circle: browser skripty ve `scripts/`, pak `python3 scripts/update_all.py`. "
             "Viz **`scripts/Aktualizace.md`**."
         )
@@ -1259,13 +1442,16 @@ def render_monthly_top_episodes(
     df: pd.DataFrame,
     monthly_yt: Optional[pd.DataFrame],
     monthly_rc: Optional[pd.DataFrame],
+    perf_years: Optional[Sequence[int]] = None,
 ):
     st.markdown(f"### Měsíční top epizoda ({L_CELKEM_VYUŽITÍ})")
+    monthly_yt = filter_monthly_by_years(monthly_yt, perf_years) if perf_years is not None else monthly_yt
+    monthly_rc = filter_monthly_by_years(monthly_rc, perf_years) if perf_years is not None else monthly_rc
     has_yt = monthly_yt is not None and len(monthly_yt) > 0
     has_rc = monthly_rc is not None and len(monthly_rc) > 0
     if not has_yt and not has_rc:
         st.info(
-            "Měsíční data nejsou dostupná (YouTube ani Red Circle). "
+            "Měsíční data nejsou dostupná ve zvolených letech výkonu (YouTube ani Red Circle). "
             "Doplňte měsíční CSV a obnovte stránku."
         )
         return
@@ -1273,7 +1459,7 @@ def render_monthly_top_episodes(
     if has_yt and has_rc:
         st.caption(
             f"Žebříček podle součtu {L_ZHLÉDNUTÍ.lower()} (YouTube) a {L_STAŽENÍ.lower()} (Red Circle) "
-            "ve zvoleném měsíci."
+            "ve zvoleném měsíci (jen roky výkonu ze sidebaru)."
         )
     elif has_yt:
         st.caption(
@@ -1610,19 +1796,29 @@ def main():
         )
         return
 
-    filtered = render_filters(df)
-    if filtered.empty:
-        st.warning("Pro zvolené filtry nejsou žádná data.")
-        return
-
     monthly_mtime = MONTHLY_CSV_PATH.stat().st_mtime if MONTHLY_CSV_PATH.exists() else 0.0
     monthly_yt = load_monthly_yt(str(MONTHLY_CSV_PATH), monthly_mtime)
     monthly_rc_mtime = (
         MONTHLY_RC_CSV_PATH.stat().st_mtime if MONTHLY_RC_CSV_PATH.exists() else 0.0
     )
     monthly_rc = load_monthly_rc(str(MONTHLY_RC_CSV_PATH), monthly_rc_mtime)
-    render_overview(filtered, df, monthly_yt, monthly_rc)
-    chart_time_trend(filtered, monthly_yt, monthly_rc)
+    year_options = available_performance_years(monthly_yt, monthly_rc)
+
+    filtered, perf_years = render_filters(df, year_options)
+    if filtered.empty:
+        st.warning("Pro zvolené filtry nejsou žádná data.")
+        return
+    if not year_options:
+        st.warning(
+            "Chybí měsíční data pro rok výkonu. Doplňte YouTube/Red Circle měsíční CSV "
+            "(viz **`scripts/Aktualizace.md`**)."
+        )
+
+    filtered = apply_performance_year(filtered, monthly_yt, monthly_rc, perf_years)
+    df_all = apply_performance_year(df, monthly_yt, monthly_rc, perf_years)
+
+    render_overview(filtered, df_all, monthly_yt, monthly_rc, perf_years=perf_years)
+    chart_time_trend(filtered, monthly_yt, monthly_rc, perf_years=perf_years)
 
     chart_source_mix(filtered)
 
@@ -1633,7 +1829,7 @@ def main():
         chart_downloads_vs_views(filtered)
 
     chart_pareto_top_episodes(filtered)
-    render_monthly_top_episodes(filtered, monthly_yt, monthly_rc)
+    render_monthly_top_episodes(filtered, monthly_yt, monthly_rc, perf_years=perf_years)
 
     render_insights(filtered, monthly_yt)
     render_nipos(filtered)
