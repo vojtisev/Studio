@@ -17,16 +17,18 @@
 ### 2.1 Levý panel – filtry
 
 - **Pořad:** Výběr jednoho nebo více pořadů. Epizody bez přiřazeného pořadu se zobrazují jako **„Bez pořadu“**. Ve výchozím stavu jsou vybraná všechna pořady (celkový přehled).
+- **Rok výkonu:** Kalendářní roky aktivity z měsíčních CSV (YouTube + Red Circle). Metriky a žebříčky ukazují **stažení a zhlédnutí, která nastala v zvolených letech**, ne lifetime ani rok vydání epizody. Výchozí = všechny dostupné roky v měsíčních datech. (Rok vydání filtrujte jen v sekci **NIPOS**.)
+- **Vyhledání** v názvu pořadu / epizody.
 
 ### 2.2 Horní přehled – čísla (metriky)
 
 
 | Ukazatel                       | Co znamená                                                                                                                                             |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Počet epizod**               | Kolik epizod (řádků) zůstane v přehledu po zúžení filtrem pořadu.                                                                                      |
-| **Celkem — Stažení**         | Součet **stažení** ze všech zobrazených epizod (Red Circle).                                                                                           |
-| **Celkem — Zhlédnutí**       | Součet **zhlédnutí** ze všech zobrazených epizod (YouTube).                                                                                            |
-| **Celkové využití**          | **Stažení + zhlédnutí** dohromady: jedna jednotka = jedno stažení **nebo** jedno zhlédnutí (jedna osoba může obojí, počítají se obě platformy zvlášť). |
+| **Počet epizod**               | Kolik epizod (řádků) zůstane po filtru pořadu (a případném textovém hledání).                                                                          |
+| **Celkem — Stažení**         | Součet **stažení** (Red Circle) za **vybrané roky výkonu** z měsíčních dat.                                                                            |
+| **Celkem — Zhlédnutí**       | Součet **zhlédnutí** (YouTube) za **vybrané roky výkonu** z měsíčních dat.                                                                             |
+| **Celkové využití**          | **Stažení + zhlédnutí** za vybrané roky výkonu: jedna jednotka = jedno stažení **nebo** jedno zhlédnutí.                                              |
 
 
 U každé metriky je v aplikaci **nápověda** (ikona „?“ u hodnoty) se stejným vysvětlením.
@@ -37,10 +39,10 @@ Pod přehledem je **jeden odhad ROI** podle **ochoty platit (WTP)** za jednotku 
 
 - **WTP: 37 Kč na využití** – hodnota z [dotazníkového šetření VISK 2024](https://www.hodnota-knihovny.cz/wp-content/uploads/2025/01/infografika_audioknihy_2024_visk.pdf) (infografika audioknihy).
 
-**Náklady ve jmenovateli** nejsou jedna pevná částka, ale součet z `**data/naklady.csv`**:
+**Náklady ve jmenovateli** nejsou jedna pevná částka, ale součet z `**data/naklady.csv`** **jen za roky zvolené ve filtru roku výkonu**:
 
-- za každý **dřívější kalendářní rok** než rok „posledního měsíce statistik“ se započítá **celá** roční částka z tabulky;
-- za **ten rok**, ve kterém leží poslední měsíc ve statistikách, se započítá poměr **`(M − 1) / 12`**, kde **M** je číslo posledního měsíce v exportu (např. poslední měsíc **březen → M = 3** → náklady za **2** měsíce roku, tj. **2/12**; kompenzuje to situaci, kdy kalendář už pokročil o měsíc dál než kompletní statistiky).
+- za každý **vybraný uzavřený rok** (nižší než rok „posledního měsíce statistik“) se započítá **celá** roční částka z tabulky;
+- pokud je ve výběru i **běžící stats-rok**, započítá se poměr **`(M − 1) / 12`**, kde **M** je číslo posledního měsíce v exportu (např. poslední měsíc **březen → M = 3** → náklady za **2** měsíce roku, tj. **2/12**; kompenzuje to situaci, kdy kalendář už pokročil o měsíc dál než kompletní statistiky).
 
 **Poslední měsíc statistik** se bere z `**data/MKP Studio - YouTube měsíčně.csv`** (nejvyšší `Měsíc` ve formátu `YYYY-MM`), případně ze `**data/statistiky_meta.json**`. Měsíční soubor se připravuje **browser extrakcí z YouTube Studia** (ne z exportu „Data v grafu“, který obsahuje jen ~5 videí). Postup: `**scripts/Aktualizace.md**` (detail v `**Jak na aktualizaci statistiky podcastů.md**`).
 
@@ -83,13 +85,13 @@ Po měsících se počítá:
 
 Na **posledním měsíci statistik** by kumulativní ROI mělo odpovídat souhrnnému ROI pro stejný filtr (stejné WTP, stejná alokace nákladů).
 
-##### Jak se do toho promítá filtr pořadu
+##### Jak se do toho promítají filtry
 
-Stejně jako u statické metriky se i graf ROI v čase vždy vztahuje k **aktuálnímu výběru pořadů**:
+Stejně jako u statické metriky se i graf ROI v čase vztahuje k **aktuálnímu výběru pořadů** a **roku výkonu**:
 
-- při výběru všech pořadů ukazuje křivku pro celé portfolio,
-- při výběru jednoho pořadu ukazuje vývoj ROI jen pro tento pořad,
-- ale náklady nejsou „skutečné náklady pořadu“; jde o **poměrně alokovaný podíl** celkových nákladů podle počtu epizod ve výběru.
+- při výběru všech pořadů ukazuje křivku pro portfolio ve zvolených letech výkonu,
+- při výběru jednoho pořadu ukazuje vývoj ROI jen pro tento pořad (stále jen ve zvolených letech),
+- náklady jsou jen za vybrané roky výkonu a jsou **poměrně alokované** podle počtu epizod ve výběru (ne „skutečné náklady pořadu“).
 
 Graf proto neslouží jako účetní evidence po měsících, ale jako **manažerský a orientační pohled na vývoj návratnosti** v čase při zachování stejného modelu, který používá hlavní ROI metrika.
 
@@ -198,7 +200,7 @@ python3 scripts/update_all.py
 ### 3.6 Poznámky k chování aplikace
 
 - Načtená data jsou v Streamlitu **cachovaná** – po změně CSV může být potřeba obnovit stránku nebo v menu „Rerun“.
-- ROI a všechny součty respektují **aktuální výběr v levém filtru**.
+- ROI a všechny součty respektují **aktuální výběr v levém filtru** (pořad + rok výkonu).
 
 ---
 
