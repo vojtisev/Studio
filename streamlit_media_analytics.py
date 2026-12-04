@@ -650,7 +650,13 @@ def load_yt_publish_and_duration(table_path: str, table_mtime: float) -> pd.Data
 
 
 def attach_nipos_fields(df: pd.DataFrame) -> pd.DataFrame:
-    """Doplní rok vydání a délku: YouTube preferovaně, rok jinak z RC PublishDate."""
+    """Doplní rok vydání a délku: YouTube preferovaně, rok jinak z RC PublishDate.
+
+    Idempotentní: pokud už sloupce existují, vrátí kopii beze změny.
+    """
+    if {"Rok", "DelkaMin", "RokZdroj"}.issubset(df.columns):
+        return df.copy()
+
     out = df.copy()
     out["Rok"] = pd.Series(pd.NA, index=out.index, dtype="Int64")
     out["DelkaMin"] = pd.Series(pd.NA, index=out.index, dtype="Float64")
@@ -683,17 +689,16 @@ def attach_nipos_fields(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_nipos(df: pd.DataFrame) -> None:
-    """Tabulka pro výkaz NIPOS: rok a délka z YouTube, využití po platformách."""
+    """Tabulka pro výkaz NIPOS: délka z YouTube, rok řídí globální filtr v sidebaru."""
     st.markdown("---")
     st.markdown("### NIPOS")
     table = attach_nipos_fields(df)
-    known = int(table["Rok"].notna().sum())
-    from_yt = int((table["RokZdroj"] == "YouTube").sum())
-    from_rc = int((table["RokZdroj"] == "Red Circle").sum())
     with_len = int(table["DelkaMin"].notna().sum())
+    from_yt = int((table.get("RokZdroj") == "YouTube").sum()) if "RokZdroj" in table.columns else 0
+    from_rc = int((table.get("RokZdroj") == "Red Circle").sum()) if "RokZdroj" in table.columns else 0
     st.caption(
-        f"Rok vydání: přednostně YouTube (**Data v tabulce**), jinak datum z Red Circle "
-        f"({from_yt}× YouTube, {from_rc}× Red Circle, celkem rok u {known} z {len(table)}). "
+        f"Rok vydání řídí filtr v sidebaru (YouTube, jinak Red Circle; "
+        f"ve výběru {from_yt}× YouTube, {from_rc}× Red Circle). "
         f"Délka jen z YouTube ({with_len} epizod). "
         f"**{L_ZHLÉDNUTÍ}** = YouTube, **{L_STAŽENÍ}** = Red Circle."
     )
@@ -701,47 +706,28 @@ def render_nipos(df: pd.DataFrame) -> None:
         st.info("Ve zvoleném filtru nejsou žádné epizody.")
         return
 
-    years = sorted(int(y) for y in table["Rok"].dropna().unique())
     max_len = float(table["DelkaMin"].max()) if table["DelkaMin"].notna().any() else 1.0
     max_len = max(1.0, math.ceil(max_len))
 
-    col_year, col_len = st.columns(2)
-    with col_year:
-        sel_years = st.multiselect(
-            "Rok vydání",
-            years,
-            default=years,
-            key="nipos_years",
-            help="YouTube rok zveřejnění; u epizod jen na Red Circle rok z PublishDate.",
-        )
-        include_unknown_year = st.checkbox(
-            "Zahrnout epizody bez roku vydání",
-            value=False,
-            key="nipos_unknown_year",
-        )
-    with col_len:
-        length_range = st.slider(
-            "Délka záznamu (minuty)",
-            min_value=0.0,
-            max_value=max_len,
-            value=(0.0, max_len),
-            step=0.5,
-            key="nipos_length",
-        )
-        include_unknown_length = st.checkbox(
-            "Zahrnout epizody bez údaje o délce",
-            value=True,
-            key="nipos_unknown_length",
-        )
+    length_range = st.slider(
+        "Délka záznamu (minuty)",
+        min_value=0.0,
+        max_value=max_len,
+        value=(0.0, max_len),
+        step=0.5,
+        key="nipos_length",
+    )
+    include_unknown_length = st.checkbox(
+        "Zahrnout epizody bez údaje o délce",
+        value=True,
+        key="nipos_unknown_length",
+    )
 
-    year_ok = table["Rok"].isin(sel_years) if sel_years else pd.Series(False, index=table.index)
-    if include_unknown_year:
-        year_ok = year_ok | table["Rok"].isna()
     lo, hi = length_range
     length_ok = table["DelkaMin"].between(lo, hi, inclusive="both")
     if include_unknown_length:
         length_ok = length_ok | table["DelkaMin"].isna()
-    shown = table.loc[year_ok & length_ok].copy()
+    shown = table.loc[length_ok].copy()
     shown = shown.sort_values(["Rok", "EpisodeName"], ascending=[False, True], na_position="last")
 
     view_cols = ["PodcastName", "EpisodeName", "Rok", "DelkaMin", "Zhlédnutí", "Downloads"]
@@ -970,19 +956,49 @@ def render_filters(df: pd.DataFrame) -> pd.DataFrame:
         key="podcasts_sel",
     )
 
+    years = sorted(int(y) for y in df["Rok"].dropna().unique()) if "Rok" in df.columns else []
+    if "years_sel" not in st.session_state:
+        st.session_state["years_sel"] = years
+    else:
+        st.session_state["years_sel"] = [y for y in st.session_state["years_sel"] if y in years]
+
+    y_all, y_none = st.sidebar.columns(2)
+    if y_all.button("Všechny roky"):
+        st.session_state["years_sel"] = years
+    if y_none.button("Žádný rok"):
+        st.session_state["years_sel"] = []
+
+    sel_years = st.sidebar.multiselect(
+        "Rok vydání",
+        years,
+        st.session_state["years_sel"],
+        key="years_sel",
+        help="Rok vydání epizody: přednostně YouTube, jinak datum z Red Circle. "
+        "Filtruje celý dashboard (katalog epizod), ne aktivitu v daném roce.",
+    )
+    include_unknown_year = st.sidebar.checkbox(
+        "Zahrnout epizody bez roku vydání",
+        value=False,
+        key="years_unknown",
+    )
+
     q_show = st.sidebar.text_input("Vyhledat v názvu pořadu", "").strip()
     q_episode = st.sidebar.text_input("Vyhledat v názvu epizody/dílu", "").strip()
 
-    # Filtr podle období publikace jsme na základě požadavku odstranili –
-    # ve výchozím stavu zobrazujeme všechny epizody bez časového omezení.
-    mask_date = pd.Series(True, index=df.index)
-
-    mask = df["PodcastName"].isin(sel_podcasts) & mask_date
+    mask = df["PodcastName"].isin(sel_podcasts)
+    if "Rok" in df.columns:
+        year_ok = df["Rok"].isin(sel_years) if sel_years else pd.Series(False, index=df.index)
+        if include_unknown_year:
+            year_ok = year_ok | df["Rok"].isna()
+        mask &= year_ok
     if q_show:
         mask &= df["PodcastName"].astype("string").str.contains(q_show, case=False, na=False)
     if q_episode:
         mask &= df["EpisodeName"].astype("string").str.contains(q_episode, case=False, na=False)
-    return df[mask]
+
+    out = df[mask]
+    st.sidebar.caption(f"Zobrazeno **{len(out)}** z {len(df)} epizod.")
+    return out
 
 
 def chart_top_episodes(df: pd.DataFrame):
@@ -1585,6 +1601,7 @@ def main():
     try:
         csv_mtime = CSV_PATH.stat().st_mtime if CSV_PATH.exists() else 0.0
         df = load_data(str(CSV_PATH), csv_mtime)
+        df = attach_nipos_fields(df)
     except FileNotFoundError:
         st.error(
             f"Soubor s daty nebyl nalezen. "

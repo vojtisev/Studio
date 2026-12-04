@@ -93,7 +93,7 @@ Stejně jako u statické metriky se i graf ROI v čase vždy vztahuje k **aktuá
 
 Graf proto neslouží jako účetní evidence po měsících, ale jako **manažerský a orientační pohled na vývoj návratnosti** v čase při zachování stejného modelu, který používá hlavní ROI metrika.
 
-Čísla se **mění podle filtru pořadu** – ukazují vždy jen vybrané pořady.
+Čísla se **mění podle filtrů v sidebaru** (pořad + **rok vydání**) – ukazují vždy jen vybrané epizody. Rok vydání: přednostně YouTube, jinak datum z Red Circle; filtruje katalog epizod, ne aktivitu v daném roce.
 
 ### 2.4 Grafy a další části stránky
 
@@ -105,7 +105,7 @@ Graf proto neslouží jako účetní evidence po měsících, ale jako **manaže
 6. **Měsíční top epizoda** – výběr měsíce a žebříček epizod podle **celkového využití** (YouTube zhlédnutí + Red Circle stažení) v daném měsíci.
 7. **Analytické vhledy a vyhledávání** – Tabulky TOP epizod a TOP pořadů. U epizod je sloupec **Ø zhlédnutí / měsíc** (lifetime YouTube ÷ měsíce od vydání; nové díly mohou mít vyšší průměr kvůli startu). U pořadů **Ø zhlédnutí / epizoda** a podíl. V sidebaru lze vyhledat konkrétní pořad nebo epizodu/díl.
 8. **Průměrná zhlédnutí na epizodu v čase** – kumulativní průměr YouTube zhlédnutí pořadu: zhlédnutí do měsíce M ÷ počet epizod **vydaných do M**. Lifetime průměr v tabulce pořadů = lifetime zhlédnutí ÷ počet epizod (intenzita na díl vs. celkový objem). Měsíc vydání bere `Datum_publikování`; když chybí, první měsíc s nenulovým zhlédnutím v `YouTube měsíčně.csv`. Po aktualizaci měsíčních dat se křivka posune automaticky.
-9. **NIPOS** – tabulka epizod s filtrem **roku vydání** a **délky záznamu** (minuty). Rok: přednostně YouTube (`Data v tabulce` → `Čas zveřejnění videa`), jinak datum z Red Circle (`Datum_publikování`). Délka jen z YouTube (`Délka` v sekundách). **Zhlédnutí** = YouTube, **stažení** = Red Circle. Respektuje filtr pořadů v sidebaru.
+9. **NIPOS** – tabulka epizod s filtrem **délky záznamu** (minuty). Rok vydání řídí globální filtr v sidebaru (YouTube → jinak Red Circle). Délka jen z YouTube (`Délka` v sekundách). **Zhlédnutí** = YouTube, **stažení** = Red Circle.
 
 Grafy jsou interaktivní (tooltip po najetí myší). U tabulek lze v rozhraní Streamlit často data zkopírovat nebo stáhnout (záleží na verzi prohlížeče a Streamlitu).
 
